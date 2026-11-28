@@ -50,18 +50,81 @@ jobs:
           # 错误路径；HTTP/1.1 + 推送重试规避
           git config --global http.version HTTP/1.1
 
+      # 先尽力把 ha-china/actions 与上游对齐（分支 + tag），这样 builder.yml 里钉住的
+      # version helper 才能被 actions.lock 工具接受。失败只告警：即使 fork 落后，下面的
+      # 冲突解析也会回退到保留旧 pin，不会让整个同步失败。
+      - name: Sync CN actions fork (best effort)
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          export GIT_TERMINAL_PROMPT=0
+          if [ -z "$GH_PAT" ]; then
+            echo "::warning::未配置 GH_PAT，跳过 ha-china/actions 同步（将保留当前版本 pin）"
+            exit 0
+          fi
+          git remote add actions-upstream https://github.com/home-assistant/actions.git
+          if ! git fetch actions-upstream --force --no-tags \
+              '+refs/heads/master:refs/remotes/actions-upstream/master' \
+              '+refs/tags/*:refs/remotes/actions-upstream-tags/*'; then
+            echo "::warning::拉取上游 actions 仓库失败，跳过同步"
+            exit 0
+          fi
+          fork_url="https://${GH_PAT}@github.com/ha-china/actions.git"
+          git push --force "$fork_url" \
+            'refs/remotes/actions-upstream/master:refs/heads/master' \
+            || echo "::warning::同步 ha-china/actions 分支失败（PAT 可能无权限）"
+          git push --force "$fork_url" \
+            'refs/remotes/actions-upstream-tags/*:refs/tags/*' \
+            || echo "::warning::同步 ha-china/actions 标签失败（PAT 可能无权限）"
+
       # 用 merge（而不是 reset）同步上游：本地自定义内容不会被冲掉，上游更新正常并入。
-      # 只有双方改到同一行才会冲突，此时任务失败，需要手动合并后重跑。
+      # 已知冲突会被自动解决：
+      #   - builder.yml：把上游的 version helper 换成 ha-china/actions 镜像；
+      #   - actions.lock：由 gh-actions-lock 按当前 workflow 重新生成。
+      # 只有出现其他未知冲突时才会失败，需要人工处理。
       - name: Sync main with upstream (merge)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git remote add upstream https://github.com/home-assistant/supervisor.git
           git fetch upstream --tags --force
           git checkout main
+
           if ! git merge upstream/main --no-edit; then
-            echo "::error::合并上游 main 发生冲突，需要手动解决后推送。"
-            git status --short
-            exit 1
+            echo "::notice::合并冲突，尝试自动解决已知的 CN 定制冲突"
+            conflicts=$(git diff --name-only --diff-filter=U | sort)
+            echo "Conflicted files: ${conflicts}"
+
+            unexpected=$(printf '%s\n' "$conflicts" \
+              | grep -vxE '(\.github/workflows/builder\.yml|\.github/workflows/actions\.lock)' \
+              | grep -v '^$' || true)
+            if [ -n "$unexpected" ]; then
+              echo "::error::出现未知冲突，需要手动解决：${unexpected}"
+              git status --short
+              exit 1
+            fi
+
+            if printf '%s\n' "$conflicts" | grep -qx '.github/workflows/builder.yml'; then
+              python3 .github/scripts/resolve_cn_builder_conflicts.py \
+                || { echo "::error::builder.yml 冲突无法自动解决，需要手动处理。"; exit 1; }
+              git add .github/workflows/builder.yml
+            fi
+
+            if printf '%s\n' "$conflicts" | grep -qx '.github/workflows/actions.lock'; then
+              # 锁文件整体由工具重写，先取任一版本再重新生成
+              git checkout --ours -- .github/workflows/actions.lock
+              git add .github/workflows/actions.lock
+            fi
+
+            echo "::group::Regenerate actions.lock"
+            gh extension install github/gh-actions-lock --pin v0.5.0 >/dev/null 2>&1 || true
+            gh actions-lock || { echo "::error::actions.lock 重新生成失败。"; exit 1; }
+            echo "::endgroup::"
+            git add .github/workflows/actions.lock
+
+            git commit --no-edit
           fi
+
           for i in 1 2 3 4 5; do
             if git push origin main; then
               break
