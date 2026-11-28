@@ -79,12 +79,17 @@ jobs:
             END { for (r in plain) print (r in peeled ? peeled[r] : plain[r]), r }' \
             /tmp/actions-tags.txt \
             | while read -r sha ref; do
-                gh api "repos/ha-china/actions/git/refs/$ref" >/dev/null 2>&1 && continue
+                tag="${ref#refs/tags/}"
+                if gh api "repos/ha-china/actions/git/ref/tags/$tag" >/dev/null 2>&1; then
+                  continue
+                fi
                 if gh api --method POST repos/ha-china/actions/git/refs \
                      -f "ref=$ref" -f "sha=$sha" >/dev/null 2>&1; then
-                  echo "created tag ${ref#refs/tags/}"
+                  echo "created tag $tag"
+                elif gh api "repos/ha-china/actions/git/ref/tags/$tag" >/dev/null 2>&1; then
+                  : # 并发竞态：tag 已被创建，无需告警
                 else
-                  echo "::warning::创建 tag ${ref#refs/tags/} 失败"
+                  echo "::warning::创建 tag $tag 失败"
                 fi
               done
 
