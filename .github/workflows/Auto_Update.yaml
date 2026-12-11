@@ -1,0 +1,222 @@
+name: Sync Fork with Upstream
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Supervisor version difference
+        id: version_check
+        run: |
+          # 用 git ls-remote 直接读上游 tag，不走 GitHub API，避免限流导致定时任务失败
+          # 只认 YYYY.M.P 形式的正式 release tag，且不写死年份（跨年仍然有效）
+          latest_ver=$(git ls-remote --tags https://github.com/home-assistant/supervisor.git \
+            | awk '{print $2}' \
+            | sed -e 's|refs/tags/||' -e 's|\^{}$||' \
+            | grep -E '^[0-9]{4}\.[0-9]+\.[0-9]+$' \
+            | sort -u -V | tail -1)
+          last_ver=$(curl -s "https://${{ secrets.VER_URL }}/stable.json" | jq -r '.supervisor')
+          echo "Latest version: $latest_ver"
+          echo "Last version: $last_ver"
+          if [ -z "$latest_ver" ]; then
+            echo "::error::无法从上游仓库获取最新 supervisor 版本 tag，中止运行。"
+            exit 1
+          fi
+          echo "latest_ver=$latest_ver" >> $GITHUB_ENV
+          # 如果是定时任务（schedule）则判断版本是否一样，一样则退出；手工 workflow_dispatch 时，哪怕版本一样也不退出
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$latest_ver" = "$last_ver" ]; then
+            echo "Versions are the same, skip workflow (scheduled run)."
+            exit 1
+          fi
+
+      - name: Checkout your fork
+        uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+          # 保留 checkout 写入的 GITHUB_TOKEN 凭据供后续 git push 使用：
+          # 本工作流只操作本仓库，GITHUB_TOKEN(contents:write)即可，无需 PAT
+          persist-credentials: true
+
+      - name: Set up Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          # GitHub 部分边缘节点缓存了本仓库历史迁移的 301 重定向，会把 push 打到
+          # 错误路径；HTTP/1.1 + 推送重试规避
+          git config --global http.version HTTP/1.1
+
+      # 尽力把 ha-china/actions 与上游对齐（分支 + tag）。走 API 而不是 git push，
+      # 因为 actions/checkout 的持久凭据会覆盖 URL 里带的 PAT。失败只告警：即使 fork
+      # 落后，下面的 builder.yml 冲突解析也会回退到保留当前 pin，不会让同步失败。
+      - name: Sync CN actions fork (best effort)
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -z "$GH_PAT" ]; then
+            echo "::warning::未配置 GH_PAT，跳过 ha-china/actions 同步（将保留当前版本 pin）"
+            exit 0
+          fi
+          export GH_TOKEN="$GH_PAT"
+          if [ "$(gh api repos/ha-china/actions --jq '.permissions.push' 2>/dev/null)" != "true" ]; then
+            echo "::warning::GH_PAT 无 ha-china/actions 写权限，跳过同步（将保留当前版本 pin）"
+            exit 0
+          fi
+          gh repo sync ha-china/actions --source home-assistant/actions -b master \
+            || echo "::warning::同步 ha-china/actions 分支失败"
+          # gh repo sync 不同步 tag，这里把上游缺失的 tag 补齐（指向 commit，避免依赖
+          # tag 对象是否已被 fork 网络共享）
+          git ls-remote --tags https://github.com/home-assistant/actions.git > /tmp/actions-tags.txt
+          awk '{
+              ref = $2; sha = $1;
+              if (ref ~ /\^\{\}$/) { sub(/\^\{\}$/, "", ref); peeled[ref] = sha }
+              else { plain[ref] = sha }
+            }
+            END { for (r in plain) print (r in peeled ? peeled[r] : plain[r]), r }' \
+            /tmp/actions-tags.txt \
+            | while read -r sha ref; do
+                tag="${ref#refs/tags/}"
+                if gh api "repos/ha-china/actions/git/ref/tags/$tag" >/dev/null 2>&1; then
+                  continue
+                fi
+                if gh api --method POST repos/ha-china/actions/git/refs \
+                     -f "ref=$ref" -f "sha=$sha" >/dev/null 2>&1; then
+                  echo "created tag $tag"
+                elif gh api "repos/ha-china/actions/git/ref/tags/$tag" >/dev/null 2>&1; then
+                  : # 并发竞态：tag 已被创建，无需告警
+                else
+                  echo "::warning::创建 tag $tag 失败"
+                fi
+              done
+
+      # 用 merge（而不是 reset）同步上游：本地自定义内容不会被冲掉，上游更新正常并入。
+      # 已知冲突会被自动解决：
+      #   - builder.yml：把上游的 version helper 换成 ha-china/actions 镜像；
+      #   - actions.lock：由 gh-actions-lock 按当前 workflow 重新生成。
+      # 只有出现其他未知冲突时才会失败，需要人工处理。
+      - name: Sync main with upstream (merge)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git remote add upstream https://github.com/home-assistant/supervisor.git
+          git fetch upstream --tags --force
+          git checkout main
+
+          if ! git merge upstream/main --no-edit; then
+            echo "::notice::合并冲突，尝试自动解决已知的 CN 定制冲突"
+            conflicts=$(git diff --name-only --diff-filter=U | sort)
+            echo "Conflicted files: ${conflicts}"
+
+            unexpected=$(printf '%s\n' "$conflicts" \
+              | grep -vxE '(\.github/workflows/builder\.yml|\.github/workflows/actions\.lock)' \
+              | grep -v '^$' || true)
+            if [ -n "$unexpected" ]; then
+              echo "::error::出现未知冲突，需要手动解决：${unexpected}"
+              git status --short
+              exit 1
+            fi
+
+            if printf '%s\n' "$conflicts" | grep -qx '.github/workflows/builder.yml'; then
+              python3 .github/scripts/resolve_cn_builder_conflicts.py \
+                || { echo "::error::builder.yml 冲突无法自动解决，需要手动处理。"; exit 1; }
+              git add .github/workflows/builder.yml
+            fi
+
+            if printf '%s\n' "$conflicts" | grep -qx '.github/workflows/actions.lock'; then
+              # 锁文件整体由工具重写，先取任一版本再重新生成
+              git checkout --ours -- .github/workflows/actions.lock
+              git add .github/workflows/actions.lock
+            fi
+
+            echo "::group::Regenerate actions.lock"
+            gh extension install github/gh-actions-lock --pin v0.5.0 >/dev/null 2>&1 || true
+            gh actions-lock || { echo "::error::actions.lock 重新生成失败。"; exit 1; }
+            echo "::endgroup::"
+            git add .github/workflows/actions.lock
+
+            git commit --no-edit
+          fi
+
+          for i in 1 2 3 4 5; do
+            if git push origin main; then
+              break
+            fi
+            if [ "$i" = "5" ]; then
+              echo "::error::main 推送重试 5 次仍失败。"
+              exit 1
+            fi
+            echo "Push attempt $i failed, retrying in 30s..."
+            sleep 30
+          done
+
+      # 往所有上游 release tag 注入 CN 版 workflow，使 tag 上可以直接手动 dispatch 构建。
+      # 只补 fork 上缺失的 tag，或仍指向上游原始提交（未注入过）的 tag；已注入过的跳过。
+      # 这样即使定时任务漏跑几天、上游在此期间连续发多个版本，下一次运行也会把中间
+      # 漏掉的版本全部补齐，而不是只跟最新一个。
+      # 必须把整个 .github/workflows/ 与 main 对齐：GITHUB_TOKEN 只能推送与默认分支
+      # 内容一致的 workflow 文件，否则 GitHub 会以缺少 workflows 权限为由拒绝推送。
+      - name: Inject CN workflows into release tags
+        run: |
+          git ls-remote --tags https://github.com/home-assistant/supervisor.git > /tmp/up-tags.txt
+          git ls-remote --tags origin > /tmp/fork-tags.txt
+          # 解析成 "<commit sha> refs/tags/<version>"（annotated tag 取 peeled commit），
+          # 只保留 YYYY.M.P 形式的正式 release tag
+          for f in up fork; do
+            awk '{
+                ref = $2; sha = $1;
+                if (ref ~ /\^\{\}$/) { sub(/\^\{\}$/, "", ref); peeled[ref] = sha }
+                else { plain[ref] = sha }
+              }
+              END {
+                for (r in plain)
+                  print (r in peeled ? peeled[r] : plain[r]), r
+              }' "/tmp/$f-tags.txt" \
+              | grep -E ' refs/tags/[0-9]{4}\.[0-9]+\.[0-9]+$' \
+              | sort -k2 -V > "/tmp/$f-tags.parsed"
+          done
+
+          failed=0
+          while read -r up_sha ref; do
+            tag="${ref#refs/tags/}"
+            fork_sha=$(awk -v r="$ref" '$2 == r {print $1}' /tmp/fork-tags.parsed)
+            # fork 上已有该 tag 且不再指向上游原始提交 → 说明已经注入过 CN workflow
+            if [ -n "$fork_sha" ] && [ "$fork_sha" != "$up_sha" ]; then
+              continue
+            fi
+            echo "::group::注入 CN workflow 到 $tag"
+            git checkout -q -B "temp-$tag" "$tag"
+            rm -rf .github/workflows
+            git checkout main -- .github/workflows
+            git add -A .github/workflows
+            if ! git commit -q -m "Add CN workflows to tag $tag"; then
+              echo "::notice::$tag 的 workflow 已与 main 一致，跳过推送"
+              echo "::endgroup::"
+              continue
+            fi
+            git tag -f "$tag" >/dev/null
+            pushed=0
+            for i in 1 2 3 4 5; do
+              if git push origin "$tag" --force < /dev/null; then
+                pushed=1
+                break
+              fi
+              echo "Push attempt $i failed, retrying in 30s..."
+              sleep 30
+            done
+            echo "::endgroup::"
+            if [ "$pushed" = "0" ]; then
+              echo "::error::tag $tag 推送重试 5 次仍失败。"
+              failed=1
+            fi
+          done < /tmp/up-tags.parsed
+
+          if [ "$failed" != "0" ]; then
+            echo "::error::部分 release tag 注入失败，下次运行会重试。"
+            exit 1
+          fi

@@ -11,32 +11,31 @@ jobs:
     name: Release Drafter
     steps:
       - name: Checkout the repository
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Find Next Version
+      - name: Find next version
         id: version
         run: |
           declare -i newpost
           latest=$(git describe --tags $(git rev-list --tags --max-count=1))
           latestpre=$(echo "$latest" | awk '{split($0,a,"."); print a[1] "." a[2]}')
-          datepre=$(date --utc '+%Y.%m')
-
+          datepre=$(date --utc '+%Y.%-m')
 
           if [[ "$latestpre" == "$datepre" ]]; then
-              latestpost=$(echo "$latest" | awk '{split($0,a,"."); print a[3]}')
-              newpost=$latestpost+1
+            latestpost=$(echo "$latest" | awk '{split($0,a,"."); print a[3]}')
+            newpost=$latestpost+1
           else
-              newpost=0
+            newpost=0
           fi
 
-          echo Current version:    $latest
+          echo Current version: $latest
           echo New target version: $datepre.$newpost
           echo "version=$datepre.$newpost" >> "$GITHUB_OUTPUT"
 
       - name: Run Release Drafter
-        uses: release-drafter/release-drafter@4d75298e00d9e34c483e5ff8c68d0ea1c1940c1e # v7.5.1
+        uses: release-drafter/release-drafter@v7.11.0
         with:
           tag: ${{ steps.version.outputs.version }}
           name: ${{ steps.version.outputs.version }}
