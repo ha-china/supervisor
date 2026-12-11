@@ -1,8 +1,9 @@
 name: Sync Fork with Upstream
 
 on:
-  schedule:
-    - cron: '0 0 * * *'
+  # 本仓库是 fork：GitHub 会自动停用带 schedule 触发器的工作流（其自动化会把它
+  # 置为 disabled_manually，手动重新启用后很快又会被停用）。因此这里刻意不保留
+  # schedule，改由外部非 fork 仓库的定时任务调用 workflow_dispatch 触发。
   workflow_dispatch:
 
 permissions:
@@ -30,11 +31,6 @@ jobs:
             exit 1
           fi
           echo "latest_ver=$latest_ver" >> $GITHUB_ENV
-          # 如果是定时任务（schedule）则判断版本是否一样，一样则退出；手工 workflow_dispatch 时，哪怕版本一样也不退出
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "$latest_ver" = "$last_ver" ]; then
-            echo "Versions are the same, skip workflow (scheduled run)."
-            exit 1
-          fi
 
       - name: Checkout your fork
         uses: actions/checkout@v6.0.2
