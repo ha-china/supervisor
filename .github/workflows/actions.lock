@@ -3,12 +3,15 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/Auto_Update.yaml':
+        - 'actions/checkout@v6.0.2'
     '.github/workflows/actions-lock.yaml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/builder.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
+        - 'ha-china/actions@2026.11.0'
         - 'home-assistant/actions@2026.11.0'
         - 'home-assistant/builder@2026.09.0'
         - 'home-assistant/wheels@2026.07.0'
@@ -40,6 +43,11 @@ dependencies:
         commit: 'sha1-55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         owner_id: 44036562
         repo_id: 215566462
+    'actions/checkout@v6.0.2':
+        ref: 'v6.0.2'
+        commit: 'sha1-de0fac2e4500dabe0009e67214ff5f5447ce83dd'
+        owner_id: 44036562
+        repo_id: 197814629
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -114,6 +122,11 @@ dependencies:
         repo_id: 273043452
         uses:
             - 'actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f'
+    'ha-china/actions@2026.11.0':
+        ref: '2026.11.0'
+        commit: 'sha1-07f46fd2e19967768b5fd3000f91f857452b767c'
+        owner_id: 198424648
+        repo_id: 1008175994
     'home-assistant/actions@2026.11.0':
         ref: '2026.11.0'
         commit: 'sha1-07f46fd2e19967768b5fd3000f91f857452b767c'
