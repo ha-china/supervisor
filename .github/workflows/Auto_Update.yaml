@@ -16,9 +16,11 @@ jobs:
         id: version_check
         run: |
           # 用 git ls-remote 直接读上游 tag，不走 GitHub API，避免限流导致定时任务失败
-          latest_ver=$(git ls-remote --tags https://github.com/home-assistant/supervisor.git 'refs/tags/2026.*' \
+          # 只认 YYYY.M.P 形式的正式 release tag，且不写死年份（跨年仍然有效）
+          latest_ver=$(git ls-remote --tags https://github.com/home-assistant/supervisor.git \
             | awk '{print $2}' \
             | sed -e 's|refs/tags/||' -e 's|\^{}$||' \
+            | grep -E '^[0-9]{4}\.[0-9]+\.[0-9]+$' \
             | sort -u -V | tail -1)
           last_ver=$(curl -s "https://${{ secrets.VER_URL }}/stable.json" | jq -r '.supervisor')
           echo "Latest version: $latest_ver"
@@ -153,23 +155,68 @@ jobs:
             sleep 30
           done
 
-      # 往最新 release tag 注入 CN 版 workflow，使 tag 上可以直接手动 dispatch 构建。
+      # 往所有上游 release tag 注入 CN 版 workflow，使 tag 上可以直接手动 dispatch 构建。
+      # 只补 fork 上缺失的 tag，或仍指向上游原始提交（未注入过）的 tag；已注入过的跳过。
+      # 这样即使定时任务漏跑几天、上游在此期间连续发多个版本，下一次运行也会把中间
+      # 漏掉的版本全部补齐，而不是只跟最新一个。
       # 必须把整个 .github/workflows/ 与 main 对齐：GITHUB_TOKEN 只能推送与默认分支
       # 内容一致的 workflow 文件，否则 GitHub 会以缺少 workflows 权限为由拒绝推送。
-      - name: Inject CN workflow into release tag
+      - name: Inject CN workflows into release tags
         run: |
-          git checkout -B temp-$latest_ver $latest_ver
-          rm -rf .github/workflows
-          git checkout main -- .github/workflows
-          git add -A .github/workflows
-          git commit -m "Add CN workflows to tag $latest_ver" || echo "No changes to commit"
-          git tag -f $latest_ver
-          for i in 1 2 3 4 5; do
-            if git push origin "$latest_ver" --force; then
-              exit 0
-            fi
-            echo "Push attempt $i failed, retrying in 30s..."
-            sleep 30
+          git ls-remote --tags https://github.com/home-assistant/supervisor.git > /tmp/up-tags.txt
+          git ls-remote --tags origin > /tmp/fork-tags.txt
+          # 解析成 "<commit sha> refs/tags/<version>"（annotated tag 取 peeled commit），
+          # 只保留 YYYY.M.P 形式的正式 release tag
+          for f in up fork; do
+            awk '{
+                ref = $2; sha = $1;
+                if (ref ~ /\^\{\}$/) { sub(/\^\{\}$/, "", ref); peeled[ref] = sha }
+                else { plain[ref] = sha }
+              }
+              END {
+                for (r in plain)
+                  print (r in peeled ? peeled[r] : plain[r]), r
+              }' "/tmp/$f-tags.txt" \
+              | grep -E ' refs/tags/[0-9]{4}\.[0-9]+\.[0-9]+$' \
+              | sort -k2 -V > "/tmp/$f-tags.parsed"
           done
-          echo "::error::tag 推送重试 5 次仍失败。"
-          exit 1
+
+          failed=0
+          while read -r up_sha ref; do
+            tag="${ref#refs/tags/}"
+            fork_sha=$(awk -v r="$ref" '$2 == r {print $1}' /tmp/fork-tags.parsed)
+            # fork 上已有该 tag 且不再指向上游原始提交 → 说明已经注入过 CN workflow
+            if [ -n "$fork_sha" ] && [ "$fork_sha" != "$up_sha" ]; then
+              continue
+            fi
+            echo "::group::注入 CN workflow 到 $tag"
+            git checkout -q -B "temp-$tag" "$tag"
+            rm -rf .github/workflows
+            git checkout main -- .github/workflows
+            git add -A .github/workflows
+            if ! git commit -q -m "Add CN workflows to tag $tag"; then
+              echo "::notice::$tag 的 workflow 已与 main 一致，跳过推送"
+              echo "::endgroup::"
+              continue
+            fi
+            git tag -f "$tag" >/dev/null
+            pushed=0
+            for i in 1 2 3 4 5; do
+              if git push origin "$tag" --force < /dev/null; then
+                pushed=1
+                break
+              fi
+              echo "Push attempt $i failed, retrying in 30s..."
+              sleep 30
+            done
+            echo "::endgroup::"
+            if [ "$pushed" = "0" ]; then
+              echo "::error::tag $tag 推送重试 5 次仍失败。"
+              failed=1
+            fi
+          done < /tmp/up-tags.parsed
+
+          if [ "$failed" != "0" ]; then
+            echo "::error::部分 release tag 注入失败，下次运行会重试。"
+            exit 1
+          fi
