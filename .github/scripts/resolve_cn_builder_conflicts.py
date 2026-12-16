@@ -21,11 +21,12 @@ Exit code 0 means every hunk was resolved and the file was rewritten.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 
-PATH = ".github/workflows/builder.yml"
+PATH = Path(".github/workflows/builder.yml")
 FORK = "https://github.com/ha-china/actions.git"
 
 OURS_RE = re.compile(r"^(\s*uses:\s*)ha-china/actions/helpers/version@(\S+)(.*)$")
@@ -42,9 +43,10 @@ def fork_has_ref(ref: str) -> bool:
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError):  # fmt: skip
         return False
     return bool(result.stdout.strip())
 
@@ -79,11 +81,12 @@ def split_hunks(lines: list[str]) -> list[list[str] | None]:
 
 
 def main() -> int:
-    with open(PATH, encoding="utf-8") as handle:
+    """Rewrite ``builder.yml`` with every auto-resolvable conflict applied."""
+    with PATH.open(encoding="utf-8") as handle:
         lines = handle.read().splitlines(keepends=True)
 
     if not any(line.startswith("<<<<<<<") for line in lines):
-        print("No conflict markers in builder.yml, nothing to do.")
+        sys.stdout.write("No conflict markers in builder.yml, nothing to do.\n")
         return 0
 
     output: list[str] = []
@@ -107,7 +110,9 @@ def main() -> int:
         indent, ref, rest = match.groups()
 
         if fork_has_ref(ref):
-            print(f"builder.yml: adopting ha-china/actions/helpers/version@{ref}")
+            sys.stdout.write(
+                f"builder.yml: adopting ha-china/actions/helpers/version@{ref}\n"
+            )
             output.append(f"{indent}ha-china/actions/helpers/version@{ref}{rest}\n")
             continue
 
@@ -115,9 +120,9 @@ def main() -> int:
             (line for line in ours if OURS_RE.match(line.rstrip("\r\n"))), None
         )
         if ours_line is not None:
-            print(
+            sys.stdout.write(
                 f"builder.yml: ha-china/actions has no ref '{ref}' yet, "
-                "keeping the current pin."
+                "keeping the current pin.\n"
             )
             output.append(ours_line if ours_line.endswith("\n") else ours_line + "\n")
         else:
@@ -132,7 +137,7 @@ def main() -> int:
         sys.stderr.write("\n")
         return 1
 
-    with open(PATH, "w", encoding="utf-8", newline="\n") as handle:
+    with PATH.open("w", encoding="utf-8", newline="\n") as handle:
         handle.writelines(output)
     return 0
 
